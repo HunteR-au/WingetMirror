@@ -1,0 +1,12 @@
+# Packages to mirror — one winget PackageIdentifier per line.
+# Identifiers are case-sensitive; find them with: winget search <name>
+# Usage: winget-scraper -packages-file packages.example.txt
+
+7zip.7zip
+Git.Git
+Microsoft.PowerToys
+Microsoft.VisualStudioCode
+Mozilla.Firefox
+Notepad++.Notepad++
+BurntSushi.ripgrep.MSVC
+voidtools.Everything
