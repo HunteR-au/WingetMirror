@@ -1,0 +1,241 @@
+# WingetMirror scraper blocklist.
+#
+# Usage:  winget-scraper -data ./data -blacklist blacklist.yaml ...
+# or copy this file to <data>/blacklist.yaml and it is picked up automatically.
+#
+# A package is blocked when ANY rule below matches. Blocked packages are
+# logged with the matching reason and recorded in scrape-log.jsonl
+# ("blacklisted" events). Entries that match nothing are harmless.
+#
+# Every concrete entry below was verified to exist in microsoft/winget-pkgs
+# (checked 2026-08). This mirror serves DEVELOPERS, so game/entertainment/
+# cryptocurrency software is blocked while developer tooling is deliberately
+# kept — see the "kept on purpose" notes at the bottom.
+
+# ==============================================================================
+# Rule 1: block packages containing Chinese characters
+# ==============================================================================
+# Blocks any package whose PackageIdentifier, or whose default-locale
+# PackageName / Publisher / Moniker, contains Han-script characters.
+# Only the DEFAULT locale is inspected: western packages routinely ship
+# translated zh-CN locale files (7zip, Firefox, ...) and must not be blocked
+# for that. Script names are Go/Unicode script names — add e.g. Hangul or
+# Cyrillic here if policy requires.
+#
+# NOTE: this rule cannot catch Chinese-origin software published under a
+# purely Latin name; see the optional publisher section at the bottom.
+blockedScripts:
+  - Han
+
+# ==============================================================================
+# Publisher blocks
+# ==============================================================================
+# Matching is safe against false positives: an entry must equal the first
+# segment of the PackageIdentifier (spaces ignored) or appear as consecutive
+# whole words in the manifest's Publisher field — "Epic Games" matches
+# "Epic Games, Inc." but "EA" can never match "TEAm".
+publishers:
+
+  # --- Game stores, launchers and game publishers -----------------------------
+  - Valve                 # Steam (also blocks Valve.SteamCMD — see notes at bottom)
+  - Electronic Arts       # EA app / Origin
+  - Ubisoft               # Ubisoft Connect
+  - Blizzard              # Battle.net
+  - Riot Games            # League of Legends / Valorant
+  - GOG                   # GOG Galaxy (CD Projekt)
+  - Rockstar Games        # Rockstar Games Launcher
+  - Bethesda              # Bethesda launcher
+  - Wargaming             # World of Tanks / Warships
+  - Roblox
+  - ItchIo                # itch.io store client
+  - Tencent               # WeGame etc. (also a Chinese publisher)
+  - NetEase               # (also a Chinese publisher)
+  - PerfectWorld          # Steam China distribution (also a Chinese publisher)
+  - PlayStation           # PS Remote Play etc.
+  - Garena
+  - Paradox Interactive
+  - Overwolf              # in-game overlay / CurseForge
+  - Playnite              # game library manager
+  - Jagex                 # RuneScape
+  - RuneLite              # third-party RuneScape client (separate publisher from Jagex)
+  - HeroicGamesLauncher   # open-source Epic/GOG launcher
+  - HumbleBundle          # Humble games store app
+  - SideQuestVR           # VR game sideloading
+  - VRChat                # VRChat Creator Companion
+  # Epic Games is intentionally NOT blocked publisher-wide: EpicGames.RADDebugger,
+  # EpicGames.EpicOnlineServicesSDK.* and EpicGames.Lore* are developer tools.
+  # The store client itself is blocked per-package below.
+
+  # --- Minecraft ecosystem -----------------------------------------------------
+  # The 'Minecraft' pattern below catches Mojang's own packages, but these
+  # third-party Minecraft launchers/mod platforms have no "Minecraft" in
+  # their identifiers:
+  - Mojang                # official launcher + Bedrock server (belt & braces)
+  - PrismLauncher
+  - ElyPrismLauncher
+  - ATLauncher
+  - GorillaDevs           # GDLauncher
+  - MultiMC
+  - PolyMC
+  - Moonsworth            # Lunar Client
+  - Badlion               # Badlion Client
+  - Modrinth              # mod platform app
+
+  # --- Game-console emulators --------------------------------------------------
+  # CAUTION when extending this group with patterns: CE-Programming.CEmu is a
+  # TI-84 *calculator* emulator (education/dev tool) — never block 'emu' or
+  # 'cemu' as a substring.
+  - Cemu                  # Wii U
+  - DolphinEmulator       # GameCube / Wii
+  - DeSmuMETeam           # Nintendo DS
+  - melonDS               # Nintendo DS
+  - JeffreyPfau           # mGBA (Game Boy Advance)
+  - Libretro              # RetroArch
+  - Mupen64               # Nintendo 64
+  - PCSX2Team             # PlayStation 2
+  - PPSSPPTeam            # PSP
+  - Vita3K                # PS Vita
+  - ScummVM               # retro adventure-game runtime
+  - ES-DE                 # EmulationStation Desktop Edition (frontend)
+  - Emulationstation      # emulator frontend
+
+  # --- Cryptocurrency: wallets, nodes, exchanges -------------------------------
+  # The 'Bitcoin' pattern below already covers BitcoinCoreProject.
+  # CAUTION when extending this group: never pattern-block 'crypto', 'ledger',
+  # 'wallet', 'miner' or 'kraken' as substrings — that would catch GitKraken
+  # (git client), hledger (accounting), Cryptomator (encryption), IIS Crypto
+  # (TLS hardening), MinerU (PDF extraction) and other legitimate dev tools.
+  - BinanceTech           # Binance exchange app
+  - CakeWallet
+  - Coinomi
+  - Electrum              # Bitcoin wallet
+  - Ethereum              # geth, grid
+  - FeatherWallet         # Monero wallet
+  - LedgerHQ              # Ledger Live (hardware wallet)
+  - SatoshiLabs           # Trezor Suite + Bridge (hardware wallet)
+  - sparrowwallet
+  - zkSNACKs              # Wasabi Wallet
+  - MyMonero
+  - MyTonWallet
+  - Litecoin
+  - DogecoinCoreproject
+  - NamecoinProject
+  - ChiaNetwork           # Chia blockchain GUI
+  - CactusNetwork         # Cactus blockchain GUI
+  - ShiftCryptoAG         # BitBox (hardware wallet)
+
+  # --- Game modding / cheating / game-streaming --------------------------------
+  - MoonlightGameStreamingProject
+  - LizardByte            # Sunshine (game-stream host)
+  - NexusMods             # Vortex mod manager
+  - ModOrganizer2
+  - WowUp                 # WoW addon managers (all 4 packages)
+
+  # --- Open-source / indie games shipped directly (no launcher) ----------------
+  - SuperTux
+  - SuperTuxKart
+  - OpenTTD
+  - OpenRA                # Red Alert engine
+  - OpenRCT2              # RollerCoaster Tycoon 2 engine
+  - OpenMW                # Morrowind engine
+  - LuantiTeam            # Luanti (ex-Minetest)
+  - Wesnoth
+  - EndlessSky
+  - Warzone2100Project
+  - WidelandsDevelopmentTeam
+  - WildfireGames         # 0 A.D.
+  - Xonotic
+  - Veloren
+  - FreeCiv
+  - Nethack
+  - Bay12Games            # Dwarf Fortress Classic
+  - ppy                   # osu!
+
+# ==============================================================================
+# Package blocks (exact PackageIdentifier, case-insensitive)
+# ==============================================================================
+# For game/crypto software from publishers that ALSO ship software this mirror
+# should keep — a publisher-wide block would cause collateral damage.
+packages:
+
+  # --- Game clients from mixed publishers --------------------------------------
+  - Amazon.Games                    # Amazon also ships Kindle, AWS CLI, Corretto, ...
+  - EpicGames.EpicGamesLauncher     # Epic also ships RADDebugger + EOS SDK (kept)
+  - EpicGames.EpicOnlineServices    # runtime for the store/launcher
+  - Nvidia.GeForceNow               # Nvidia also ships CUDA, Nsight, PhysX (kept)
+  - Meta.Oculus                     # VR gaming; package-level in case Meta adds non-game software
+  - Meta.OculusPlatformUtility
+  - derrod.legendary                # CLI for the Epic store
+
+  # --- Emulators from single-package publishers --------------------------------
+  - Stenzek.DuckStation             # PlayStation 1
+  - GrumpyCoders.PCSX-Redux         # PlayStation 1
+  - xemu-project.xemu               # original Xbox
+  - SteamGridDB.RomManager
+
+  # --- Cryptocurrency from mixed/single-package publishers ---------------------
+  - Kraken.KrakenDesktop            # exchange app (publisher "Kraken" is distinct
+                                    # from GitKraken, whose publisher is Axosoft)
+  - AutonomousSoftware.MetronomeWallet
+  - SimpleLedger.ElectronCashSLP
+  - VovSoft.CryptocurrencyTracker   # VovSoft ships dozens of unrelated utilities
+
+  # --- Cheat / trainer / game-account tools -------------------------------------
+  - WeMod.WeMod                     # game trainer
+  - WeMod.WeMod.Beta
+  - YongcanYang.GameCheatsManager
+  - Gibbed.SteamAchievementManager
+  - atom0s.Steamless                # Steam DRM removal
+  - JustArchiNET.ArchiSteamFarm     # Steam card-farming bot
+  - PrimeBuild.LightCrosshair       # crosshair overlay
+  - ebkr.r2modman                   # game mod manager
+
+# ==============================================================================
+# Pattern blocks (case-insensitive regular expressions on the PackageIdentifier)
+# ==============================================================================
+# Keep patterns narrow — see the substring warnings in the crypto and emulator
+# groups above. Identifiers never contain spaces, so multi-word names must be
+# written without them (e.g. LeagueOfLegends, not "League of Legends").
+patterns:
+  - 'Minecraft'           # Mojang launcher/server + anything Minecraft-named
+  - 'CSGO'
+  - 'Bitcoin'             # covers BitcoinCoreProject.* and friends
+  - 'LeagueOfLegends'     # RiotGames.LeagueOfLegends.* (redundant with the
+                          # Riot Games publisher block, kept as belt & braces)
+  - 'VALORANT'
+
+# ==============================================================================
+# Optional: Chinese vendors with Latin-only names
+# ==============================================================================
+# The Han-script rule does NOT catch these. Uncomment (append to `publishers:`
+# above) if your policy is "Chinese-origin software" rather than "Chinese
+# characters".
+#  - Baidu
+#  - Xiaomi
+#  - Alibaba
+#  - Kingsoft              # WPS Office
+#  - Qihoo                 # 360 Total Security
+#  - ByteDance
+#  - Huawei
+#  - DJI
+
+# ==============================================================================
+# Optional: judgment calls, currently NOT blocked
+# ==============================================================================
+# Simulators / analysis engines (arguably educational or technical):
+#  (publishers) FlightGear, OpenRails, Stockfish
+#
+# Gaming-peripheral software (developers own this hardware too):
+#  (publishers) RazerInc, SteelSeries
+#  (packages)   Corsair.iCUE.3, Corsair.iCUE.4, Corsair.iCUE.5, Guru3D.Afterburner
+#
+# Kept ON PURPOSE for a developer mirror — do not add these without thought:
+#  - Discord.Discord            standard dev-community tooling
+#  - Twitch.TwitchCLI           API development tool
+#  - Unity.*, GodotEngine.*     game *development* is developer work
+#  - EpicGames.RADDebugger      first-class native debugger
+#  - EpicGames.EpicOnlineServicesSDK.*, EpicGames.Lore*
+#  - Valve.SteamCMD             NOTE: currently blocked by the Valve publisher
+#                               entry; if your ops team manages game servers,
+#                               replace the Valve entry with package blocks for
+#                               Valve.Steam + Valve.SteamLink instead.

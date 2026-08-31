@@ -117,6 +117,64 @@ drive the incremental version detection); only payloads are pruned.
 To deliberately re-download ledgered payloads (e.g. to rebuild a lost mirror),
 pass `-ignore-ledger`, or delete `data/ledger.jsonl`.
 
+### Blacklist
+
+Block packages from ever being mirrored with a YAML config
+(see [blacklist.example.yaml](blacklist.example.yaml)): pass
+`-blacklist <file>`, or place it at `<data>/blacklist.yaml` to have it picked
+up automatically. A package is blocked when **any** rule matches:
+
+| Rule | Meaning |
+|---|---|
+| `blockedScripts` | Unicode script names (e.g. `Han`): blocks packages whose identifier or default-locale PackageName/Publisher/Moniker contains such characters. Only the *default* locale is checked — western packages shipping translated zh-CN locale files are unaffected. |
+| `publishers` | Matches the identifier's first segment (spaces ignored) or consecutive whole words of the Publisher field — `Epic Games` blocks `EpicGames.*` and publisher "Epic Games, Inc.", while `EA` can never match "TEAm". |
+| `packages` | Exact PackageIdentifiers, for cases where a publisher-wide block is too broad (`Amazon.Games` vs. Amazon's non-game software). |
+| `patterns` | Case-insensitive regexes against the PackageIdentifier. |
+
+Identifier-based rules are applied before any network traffic; the remaining
+rules are applied after the manifests are parsed, before anything is written
+or downloaded. Blocked packages are logged with the matching reason and
+recorded as `blacklisted` events in `scrape-log.jsonl`. The example file ships
+a Han-script rule plus a verified list of the video-game publishers present in
+winget-pkgs (Steam, Epic, EA, Ubisoft, Battle.net, Riot, GOG, Rockstar, …).
+
+The blacklist only stops future mirroring — packages mirrored before a rule
+was added stay in the data directory until removed by hand (delete
+`manifests/<id>/`; payloads referenced by nothing can be pruned or deleted).
+
+### Disk space cap per run (`-max-download`)
+
+When the scrape host has limited disk (e.g. a 1 TB staging box), cap how much a
+single run may download with `-max-download` — **default `1TB`**, accepting
+`KB/MB/GB/TB` (decimal), `KiB/MiB/GiB/TiB` (binary) or `0` for unlimited:
+
+```
+winget-scraper -data ./data -packages-file packages.txt -max-download 500GB
+```
+
+The cap is a hard limit on bytes kept on disk in one run, enforced three ways:
+payloads are skipped outright once the budget is spent; a payload whose
+`Content-Length` exceeds the remaining budget is skipped before any bytes are
+transferred; and downloads without a declared length are cut off mid-stream
+(and their partial file deleted) the moment they cross the limit. Concurrent
+downloads share one budget, so parallelism cannot overshoot it. When
+`-fetch-repo` downloads the winget-pkgs zipball, its size is charged against
+the same budget.
+
+Payloads that don't fit are **deferred, not failed**: the run still exits 0,
+logs `N payload(s) deferred`, and records the count in `scrape-log.jsonl`
+(`installers_deferred`). Their manifests are still mirrored, so `-status`
+lists them as `MISSING` and the next run — typically after a
+transfer-and-`-prune-payloads` cycle has freed the space — downloads exactly
+the deferred payloads and nothing else. This makes the steady-state loop on a
+space-limited host:
+
+```
+scrape (fills up to the cap) → transfer → prune → scrape again (next slice) → …
+```
+
+repeating until `-status` reports nothing missing.
+
 ### 2. Serve it (offline machine)
 
 ```

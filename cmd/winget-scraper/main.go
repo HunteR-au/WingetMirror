@@ -156,6 +156,8 @@ func main() {
 	status := flag.Bool("status", false, "report what is mirrored in the data directory and exit (flags all installers whose payload is missing)")
 	prune := flag.Bool("prune-payloads", false, "record every stored installer payload in the ledger, then delete it to free disk space (run AFTER transferring the data directory); future runs will not re-download them")
 	ignoreLedger := flag.Bool("ignore-ledger", false, "re-download payloads even if the ledger records them as previously pruned")
+	maxDownload := flag.String("max-download", "1TB", "hard cap on bytes downloaded per run (installer payloads + repo zipball); accepts KB/MB/GB/TB (decimal) or KiB/MiB/GiB/TiB (binary); 0 = unlimited")
+	blacklistPath := flag.String("blacklist", "", "YAML blocklist config (default: <data>/blacklist.yaml if it exists); see blacklist.example.yaml")
 	flag.Parse()
 
 	if *status {
@@ -163,6 +165,26 @@ func main() {
 	}
 	if *prune {
 		os.Exit(prunePayloads(*dataDir))
+	}
+
+	maxBytes, err := scraper.ParseSize(*maxDownload)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	var blacklist *scraper.Blacklist
+	blPath := *blacklistPath
+	if blPath == "" {
+		if candidate := filepath.Join(*dataDir, "blacklist.yaml"); fileExists(candidate) {
+			blPath = candidate
+		}
+	}
+	if blPath != "" {
+		blacklist, err = scraper.LoadBlacklist(blPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("blacklist: %d rule(s) loaded from %s", blacklist.RuleCount(), blPath)
 	}
 
 	client := &http.Client{Timeout: *timeout}
@@ -179,9 +201,16 @@ func main() {
 		os.Exit(2)
 	}
 
-	source, closer, err := buildSource(ctx, client, *repoPath, *fetchRepo, *githubToken, *dataDir)
+	source, closer, zipBytes, err := buildSource(ctx, client, *repoPath, *fetchRepo, *githubToken, *dataDir)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if maxBytes > 0 && zipBytes > 0 {
+		maxBytes -= zipBytes
+		if maxBytes <= 0 {
+			log.Printf("WARNING: the repo zipball consumed the entire -max-download budget; every payload will be deferred to a later run")
+			maxBytes = 1
+		}
 	}
 	if closer != nil {
 		defer closer.Close()
@@ -201,14 +230,21 @@ func main() {
 		SkipInstallers:     *skipInstallers,
 		RefreshManifests:   *refresh,
 		IgnoreLedger:       *ignoreLedger,
+		MaxRunBytes:        maxBytes,
+		Blacklist:          blacklist,
 		HTTPClient:         client,
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	log.Printf("done: %d package(s); versions: %d fetched, %d already mirrored; installers: %d downloaded, %d cached on disk, %d in ledger (pruned); %d error(s)",
-		stats.Packages, stats.Versions, stats.VersionsCached, stats.Installers, stats.InstallersSkipped, stats.InstallersPruned, len(stats.Errors))
+	log.Printf("done: %d package(s), %d blacklisted; versions: %d fetched, %d already mirrored; installers: %d downloaded (%s), %d cached on disk, %d in ledger (pruned), %d deferred; %d error(s)",
+		stats.Packages, stats.PackagesBlacklisted, stats.Versions, stats.VersionsCached, stats.Installers, scraper.FormatSize(stats.BytesDownloaded),
+		stats.InstallersSkipped, stats.InstallersPruned, stats.InstallersDeferred, len(stats.Errors))
+	if stats.InstallersDeferred > 0 {
+		log.Printf("download budget (-max-download %s) reached: %d payload(s) deferred — transfer the data directory, run -prune-payloads to free space, then re-run to fetch them",
+			*maxDownload, stats.InstallersDeferred)
+	}
 	if len(stats.Errors) > 0 {
 		log.Printf("errors:")
 		for _, e := range stats.Errors {
@@ -216,6 +252,11 @@ func main() {
 		}
 		os.Exit(1)
 	}
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
 }
 
 func collectPackages(commaList, file string) ([]string, error) {
@@ -249,17 +290,20 @@ func collectPackages(commaList, file string) ([]string, error) {
 	return pkgs, nil
 }
 
-func buildSource(ctx context.Context, client *http.Client, repoPath string, fetchRepo bool, token, dataDir string) (scraper.Source, interface{ Close() error }, error) {
+func buildSource(ctx context.Context, client *http.Client, repoPath string, fetchRepo bool, token, dataDir string) (scraper.Source, interface{ Close() error }, int64, error) {
+	var zipBytes int64
 	if fetchRepo && repoPath == "" {
 		repoPath = filepath.Join(dataDir, "cache", "winget-pkgs-master.zip")
 		log.Printf("downloading winget-pkgs zipball to %s (several hundred MB, skipped if present) ...", repoPath)
-		if err := scraper.FetchRepoZip(client, repoPath); err != nil {
-			return nil, nil, fmt.Errorf("fetch winget-pkgs zipball: %w", err)
+		n, err := scraper.FetchRepoZip(client, repoPath)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("fetch winget-pkgs zipball: %w", err)
 		}
+		zipBytes = n
 	}
 	if repoPath != "" {
 		src, closer, err := scraper.NewLocalSource(repoPath)
-		return src, closer, err
+		return src, closer, zipBytes, err
 	}
-	return &scraper.GitHubSource{Client: client, Token: token}, nil, nil
+	return &scraper.GitHubSource{Client: client, Token: token}, nil, 0, nil
 }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -40,7 +41,14 @@ type Options struct {
 	// IgnoreLedger re-downloads payloads that the ledger records as
 	// previously downloaded-and-pruned.
 	IgnoreLedger bool
-	HTTPClient   *http.Client
+	// MaxRunBytes is a hard cap on payload bytes kept on disk in this run
+	// (<= 0 = unlimited). Payloads that do not fit are deferred, not failed:
+	// a later run (typically after -prune-payloads) picks them up.
+	MaxRunBytes int64
+	// Blacklist blocks packages by identifier, publisher, pattern or Unicode
+	// script. Nil means no blocking.
+	Blacklist  *Blacklist
+	HTTPClient *http.Client
 }
 
 // Stats accumulates results across the run.
@@ -49,13 +57,17 @@ type Stats struct {
 	Packages          int
 	Versions          int // versions fetched from the source this run
 	VersionsCached    int // versions already mirrored locally
-	Installers        int
-	InstallersSkipped int // payloads already present locally
-	InstallersPruned  int // payloads absent but recorded in the ledger
-	Errors            []string
+	Installers          int
+	InstallersSkipped   int // payloads already present locally
+	InstallersPruned    int // payloads absent but recorded in the ledger
+	InstallersDeferred  int // payloads skipped because of the download budget
+	PackagesBlacklisted int
+	BytesDownloaded     int64
+	Errors              []string
 
 	events *eventLog
 	ledger *Ledger
+	budget *budget
 }
 
 func (s *Stats) addError(format string, args ...any) {
@@ -100,25 +112,47 @@ func Run(ctx context.Context, opts Options) (*Stats, error) {
 		log.Printf("ledger: %d previously pruned payload(s) will not be re-downloaded (%s)", n, LedgerPath(opts.DataDir))
 	}
 
-	stats := &Stats{events: openEventLog(opts.DataDir), ledger: ledger}
+	stats := &Stats{
+		events: openEventLog(opts.DataDir),
+		ledger: ledger,
+		budget: newBudget(opts.MaxRunBytes),
+	}
 	defer stats.events.close()
 	stats.events.log(map[string]any{
 		"event":              "run_start",
 		"source":             opts.Source.Description(),
 		"packages_requested": len(pkgs),
+		"max_run_bytes":      opts.MaxRunBytes,
 	})
 	defer func() {
+		stats.BytesDownloaded = stats.budget.Used()
 		stats.events.log(map[string]any{
-			"event":              "run_end",
-			"packages":           stats.Packages,
-			"versions_fetched":   stats.Versions,
-			"versions_cached":    stats.VersionsCached,
-			"installers":         stats.Installers,
-			"installers_cached":  stats.InstallersSkipped,
-			"installers_pruned":  stats.InstallersPruned,
-			"errors":             len(stats.Errors),
+			"event":               "run_end",
+			"packages":            stats.Packages,
+			"versions_fetched":    stats.Versions,
+			"versions_cached":     stats.VersionsCached,
+			"installers":          stats.Installers,
+			"installers_cached":   stats.InstallersSkipped,
+			"installers_pruned":   stats.InstallersPruned,
+			"installers_deferred": stats.InstallersDeferred,
+			"blacklisted":         stats.PackagesBlacklisted,
+			"bytes_downloaded":    stats.BytesDownloaded,
+			"errors":              len(stats.Errors),
 		})
 	}()
+
+	// Identifier-only blacklist rules apply before any network traffic.
+	if opts.Blacklist.RuleCount() > 0 {
+		kept := pkgs[:0]
+		for _, p := range pkgs {
+			if reason, blocked := opts.Blacklist.BlockReasonID(p); blocked {
+				recordBlacklisted(stats, p, reason)
+			} else {
+				kept = append(kept, p)
+			}
+		}
+		pkgs = kept
+	}
 
 	jobs := make(chan string)
 	var wg sync.WaitGroup
@@ -173,6 +207,10 @@ func processPackage(ctx context.Context, opts *Options, stats *Stats, pkgID stri
 		// that previously failed mid-download).
 		if !opts.RefreshManifests {
 			if mv := loadCachedVersion(opts.DataDir, pkgID, ver); mv != nil {
+				if reason, blocked := opts.Blacklist.BlockReason(mv); blocked {
+					recordBlacklisted(stats, pkgID, reason)
+					return
+				}
 				stats.mu.Lock()
 				stats.VersionsCached++
 				stats.mu.Unlock()
@@ -204,6 +242,10 @@ func processPackage(ctx context.Context, opts *Options, stats *Stats, pkgID stri
 		}
 		if !strings.EqualFold(mv.PackageIdentifier, pkgID) {
 			continue // yaml belongs to a differently-named package
+		}
+		if reason, blocked := opts.Blacklist.BlockReason(mv); blocked {
+			recordBlacklisted(stats, pkgID, reason)
+			return
 		}
 
 		destDir := filepath.Join(opts.DataDir, "manifests",
@@ -314,7 +356,16 @@ func downloadInstallers(ctx context.Context, opts *Options, stats *Stats, mv *ma
 			stats.mu.Unlock()
 			continue
 		}
-		fn, size, err := downloadOne(ctx, opts.HTTPClient, instURL, sha, destDir)
+		// Budget already spent? Defer without even opening a connection.
+		if !stats.budget.fits(1) {
+			deferForBudget(stats, mv, instURL)
+			continue
+		}
+		fn, size, err := downloadOne(ctx, opts.HTTPClient, instURL, sha, destDir, stats.budget)
+		if errors.Is(err, ErrBudgetExceeded) {
+			deferForBudget(stats, mv, instURL)
+			continue
+		}
 		if err != nil {
 			stats.addError("%s %s: download %s: %v", mv.PackageIdentifier, mv.PackageVersion, instURL, err)
 			continue
@@ -331,6 +382,21 @@ func downloadInstallers(ctx context.Context, opts *Options, stats *Stats, mv *ma
 	}
 }
 
+func recordBlacklisted(stats *Stats, pkgID, reason string) {
+	log.Printf("[%s] blacklisted: %s", pkgID, reason)
+	stats.mu.Lock()
+	stats.PackagesBlacklisted++
+	stats.mu.Unlock()
+	stats.events.log(map[string]any{"event": "blacklisted", "package": pkgID, "reason": reason})
+}
+
+func deferForBudget(stats *Stats, mv *manifest.Version, instURL string) {
+	log.Printf("[%s %s] deferred (download budget reached): %s", mv.PackageIdentifier, mv.PackageVersion, instURL)
+	stats.mu.Lock()
+	stats.InstallersDeferred++
+	stats.mu.Unlock()
+}
+
 func hasPayload(destDir string) bool {
 	entries, err := os.ReadDir(destDir)
 	if err != nil {
@@ -345,8 +411,11 @@ func hasPayload(destDir string) bool {
 }
 
 // downloadOne fetches url into destDir, verifying its SHA256 matches
-// wantSha, and returns the stored filename and size.
-func downloadOne(ctx context.Context, client *http.Client, rawURL, wantSha, destDir string) (string, int64, error) {
+// wantSha, and returns the stored filename and size. Bytes are reserved
+// against the budget as they stream; if the file is discarded for any reason
+// its reservation is released, so the budget always reflects bytes actually
+// kept on disk.
+func downloadOne(ctx context.Context, client *http.Client, rawURL, wantSha, destDir string, b *budget) (string, int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", 0, err
@@ -361,6 +430,10 @@ func downloadOne(ctx context.Context, client *http.Client, rawURL, wantSha, dest
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, fmt.Errorf("HTTP %s", resp.Status)
 	}
+	// Known size that cannot fit: defer before reading the body.
+	if resp.ContentLength > 0 && !b.fits(resp.ContentLength) {
+		return "", 0, ErrBudgetExceeded
+	}
 
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return "", 0, err
@@ -370,21 +443,27 @@ func downloadOne(ctx context.Context, client *http.Client, rawURL, wantSha, dest
 		return "", 0, err
 	}
 	tmpName := tmp.Name()
-	cleanup := func() { tmp.Close(); os.Remove(tmpName) }
+
+	bw := &budgetWriter{b: b}
+	committed := false
+	defer func() {
+		if !committed {
+			tmp.Close()
+			os.Remove(tmpName)
+			b.release(bw.n)
+		}
+	}()
 
 	h := sha256.New()
-	size, err := io.Copy(io.MultiWriter(tmp, h), resp.Body)
+	size, err := io.Copy(io.MultiWriter(tmp, h, bw), resp.Body)
 	if err != nil {
-		cleanup()
-		return "", 0, err
+		return "", 0, err // includes ErrBudgetExceeded from mid-stream cap
 	}
 	if err := tmp.Close(); err != nil {
-		cleanup()
 		return "", 0, err
 	}
 	got := hex.EncodeToString(h.Sum(nil))
 	if got != wantSha {
-		os.Remove(tmpName)
 		return "", 0, fmt.Errorf("sha256 mismatch: manifest %s, downloaded %s", wantSha, got)
 	}
 
@@ -392,9 +471,9 @@ func downloadOne(ctx context.Context, client *http.Client, rawURL, wantSha, dest
 	final := filepath.Join(destDir, fn)
 	os.Remove(final) // replace any partial/old file
 	if err := os.Rename(tmpName, final); err != nil {
-		os.Remove(tmpName)
 		return "", 0, err
 	}
+	committed = true
 	return fn, size, nil
 }
 
@@ -430,6 +509,9 @@ func sanitizeName(s string) string {
 	}
 	return s
 }
+
+// FormatSize renders a byte count human-readably (binary units).
+func FormatSize(n int64) string { return fmtSize(n) }
 
 func fmtSize(n int64) string {
 	switch {

@@ -282,40 +282,43 @@ func (s *FSSource) AllPackageIDs() ([]string, error) {
 }
 
 // FetchRepoZip downloads the winget-pkgs zipball to destPath unless it
-// already exists. This is several hundred megabytes.
-func FetchRepoZip(client *http.Client, destPath string) error {
+// already exists. This is several hundred megabytes. Returns the number of
+// bytes newly downloaded (0 when the zip was already present) so callers can
+// charge it against a run's download budget.
+func FetchRepoZip(client *http.Client, destPath string) (int64, error) {
 	if st, err := os.Stat(destPath); err == nil && st.Size() > 0 {
-		return nil
+		return 0, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return err
+		return 0, err
 	}
 	req, err := http.NewRequest(http.MethodGet, DefaultRepoZipURL, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("User-Agent", "WingetMirror-scraper")
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download %s: %s", DefaultRepoZipURL, resp.Status)
+		return 0, fmt.Errorf("download %s: %s", DefaultRepoZipURL, resp.Status)
 	}
 	tmp := destPath + ".tmp"
 	f, err := os.Create(tmp)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
+	n, err := io.Copy(f, resp.Body)
+	if err != nil {
 		f.Close()
 		os.Remove(tmp)
-		return err
+		return 0, err
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
-		return err
+		return 0, err
 	}
-	return os.Rename(tmp, destPath)
+	return n, os.Rename(tmp, destPath)
 }
