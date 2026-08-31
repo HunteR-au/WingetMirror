@@ -149,7 +149,8 @@ func main() {
 	concurrency := flag.Int("concurrency", 4, "packages processed in parallel")
 	skipInstallers := flag.Bool("skip-installers", false, "mirror manifests only, do not download installer payloads")
 	repoPath := flag.String("repo", "", "local winget-pkgs copy: git clone dir, extracted zip dir, or .zip file (instead of the GitHub API)")
-	fetchRepo := flag.Bool("fetch-repo", false, "download the winget-pkgs zipball (several hundred MB) into <data>/cache and use it as the source")
+	fetchRepo := flag.Bool("fetch-repo", false, "download the winget-pkgs zipball (several hundred MB) into <data>/cache and use it as the source; cached zip is reused until -refresh-repo")
+	refreshRepo := flag.Bool("refresh-repo", false, "with -fetch-repo: delete the cached zipball and download a fresh snapshot of winget-pkgs (picks up packages/versions published since the last fetch)")
 	githubToken := flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "GitHub token for API mode (raises the 60/hour unauthenticated rate limit)")
 	timeout := flag.Duration("timeout", 30*time.Minute, "per-request timeout for downloads")
 	refresh := flag.Bool("refresh", false, "re-fetch manifests from the source even for versions already mirrored (picks up in-place manifest fixes)")
@@ -158,6 +159,7 @@ func main() {
 	ignoreLedger := flag.Bool("ignore-ledger", false, "re-download payloads even if the ledger records them as previously pruned")
 	maxDownload := flag.String("max-download", "1TB", "hard cap on bytes downloaded per run (installer payloads + repo zipball); accepts KB/MB/GB/TB (decimal) or KiB/MiB/GiB/TiB (binary); 0 = unlimited")
 	blacklistPath := flag.String("blacklist", "", "YAML blocklist config (default: <data>/blacklist.yaml if it exists); see blacklist.example.yaml")
+	retries := flag.Int("retries", 2, "extra attempts per download for transient failures (unexpected EOF, connection resets, HTTP 5xx/429); permanent errors like 404 are never retried")
 	flag.Parse()
 
 	if *status {
@@ -201,7 +203,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	source, closer, zipBytes, err := buildSource(ctx, client, *repoPath, *fetchRepo, *githubToken, *dataDir)
+	source, closer, zipBytes, err := buildSource(ctx, client, *repoPath, *fetchRepo, *refreshRepo, *githubToken, *dataDir)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -232,6 +234,7 @@ func main() {
 		IgnoreLedger:       *ignoreLedger,
 		MaxRunBytes:        maxBytes,
 		Blacklist:          blacklist,
+		Retries:            *retries,
 		HTTPClient:         client,
 	})
 	if err != nil {
@@ -290,16 +293,25 @@ func collectPackages(commaList, file string) ([]string, error) {
 	return pkgs, nil
 }
 
-func buildSource(ctx context.Context, client *http.Client, repoPath string, fetchRepo bool, token, dataDir string) (scraper.Source, interface{ Close() error }, int64, error) {
+func buildSource(ctx context.Context, client *http.Client, repoPath string, fetchRepo, refreshRepo bool, token, dataDir string) (scraper.Source, interface{ Close() error }, int64, error) {
 	var zipBytes int64
 	if fetchRepo && repoPath == "" {
 		repoPath = filepath.Join(dataDir, "cache", "winget-pkgs-master.zip")
+		if refreshRepo {
+			if err := os.Remove(repoPath); err == nil {
+				log.Printf("removed cached zipball %s (-refresh-repo)", repoPath)
+			} else if !os.IsNotExist(err) {
+				return nil, nil, 0, fmt.Errorf("refresh repo cache: %w", err)
+			}
+		}
 		log.Printf("downloading winget-pkgs zipball to %s (several hundred MB, skipped if present) ...", repoPath)
 		n, err := scraper.FetchRepoZip(client, repoPath)
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("fetch winget-pkgs zipball: %w", err)
 		}
 		zipBytes = n
+	} else if refreshRepo {
+		log.Printf("NOTE: -refresh-repo only affects the zipball cached by -fetch-repo; it has no effect here")
 	}
 	if repoPath != "" {
 		src, closer, err := scraper.NewLocalSource(repoPath)

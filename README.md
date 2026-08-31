@@ -65,6 +65,13 @@ winget-scraper -data ./data -fetch-repo -all -skip-installers
 Useful flags: `-versions N` (latest N versions per package, default 1, `0` = all),
 `-concurrency`, `-skip-installers`, `-repo <dir|zip>` (existing clone/zipball).
 
+The `-fetch-repo` zipball is downloaded once and then reused — it is a frozen
+snapshot, so packages and versions published after the fetch are invisible to
+`-repo`/`-fetch-repo` runs until you refresh it. Pass `-refresh-repo` to
+delete the cached zip and pull a current snapshot (the re-download is charged
+against that run's `-max-download` budget); a sensible cadence is adding
+`-refresh-repo` to e.g. the first scheduled run of each week.
+
 ### Continual scraping / download tracking
 
 The scraper is designed to be re-run on a schedule; every layer is incremental
@@ -211,6 +218,19 @@ winget search --source WingetMirror ripgrep
 winget install --source WingetMirror --id BurntSushi.ripgrep.MSVC
 ```
 
+To undo everything the setup script did (remove the source, remove the trusted
+certificate, re-add the default online sources):
+
+```powershell
+.\scripts\Remove-WingetClient.ps1 -ServerUrl https://mirror.corp.local:8443 `
+    -RemoveTrustedCertificate -RestoreDefaultSources
+```
+
+`-ServerUrl` is only used to identify the certificate by connecting to the
+server; if the mirror is already gone, omit it — the script then matches the
+auto-generated certificate by its `CN=WingetMirror` subject (or pass
+`-CertificateThumbprint` explicitly).
+
 ## REST API implemented
 
 Per the [winget-cli-restsource OpenAPI spec](https://github.com/microsoft/winget-cli-restsource/tree/main/documentation):
@@ -240,6 +260,18 @@ substring matches (a superset — winget filters client-side as needed).
   the manifests; re-run the scraper (it re-downloads anything missing or partial).
 - **GitHub API rate limit** during scraping — pass `-github-token` (a fine-grained
   token with public repo read access) or switch to `-fetch-repo`.
+- **`unexpected EOF` / connection reset while scraping** — a transient network
+  failure (vendor CDN closed the connection mid-download). The scraper retries
+  these automatically with backoff (`-retries`, default 2 extra attempts); a
+  payload that still fails is picked up again on the next run. Integrity is
+  never at risk: files only enter the store after their SHA256 verifies.
+- **`HTTP 404` downloading an installer** — the manifest in winget-pkgs points
+  at a URL the vendor has deleted (common for older versions; those packages
+  fail on the real winget source too). Not retried — the version stays
+  incomplete (`-status` shows `MISSING`) until the community updates the
+  manifest; mirror a newer version or drop the package.
+- **`not found in winget-pkgs`** — package identifiers are case-sensitive
+  (`Microsoft.PowerToys`, not `microsoft.powertoys`).
 
 ## Development
 

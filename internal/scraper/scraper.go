@@ -47,7 +47,10 @@ type Options struct {
 	MaxRunBytes int64
 	// Blacklist blocks packages by identifier, publisher, pattern or Unicode
 	// script. Nil means no blocking.
-	Blacklist  *Blacklist
+	Blacklist *Blacklist
+	// Retries is the number of extra attempts per download for transient
+	// failures (unexpected EOF, connection resets, HTTP 5xx/429).
+	Retries    int
 	HTTPClient *http.Client
 }
 
@@ -361,13 +364,18 @@ func downloadInstallers(ctx context.Context, opts *Options, stats *Stats, mv *ma
 			deferForBudget(stats, mv, instURL)
 			continue
 		}
-		fn, size, err := downloadOne(ctx, opts.HTTPClient, instURL, sha, destDir, stats.budget)
+		fn, size, err := downloadOne(ctx, opts.HTTPClient, instURL, sha, destDir, stats.budget, opts.Retries)
 		if errors.Is(err, ErrBudgetExceeded) {
 			deferForBudget(stats, mv, instURL)
 			continue
 		}
 		if err != nil {
-			stats.addError("%s %s: download %s: %v", mv.PackageIdentifier, mv.PackageVersion, instURL, err)
+			hint := ""
+			var se *httpStatusError
+			if errors.As(err, &se) && se.Code == http.StatusNotFound {
+				hint = " (vendor removed the file upstream? common for older versions in winget-pkgs)"
+			}
+			stats.addError("%s %s: download %s: %v%s", mv.PackageIdentifier, mv.PackageVersion, instURL, err, hint)
 			continue
 		}
 		log.Printf("[%s %s] downloaded %s (%s)", mv.PackageIdentifier, mv.PackageVersion, fn, fmtSize(size))
@@ -410,12 +418,29 @@ func hasPayload(destDir string) bool {
 	return false
 }
 
-// downloadOne fetches url into destDir, verifying its SHA256 matches
-// wantSha, and returns the stored filename and size. Bytes are reserved
-// against the budget as they stream; if the file is discarded for any reason
-// its reservation is released, so the budget always reflects bytes actually
-// kept on disk.
-func downloadOne(ctx context.Context, client *http.Client, rawURL, wantSha, destDir string, b *budget) (string, int64, error) {
+// downloadOne fetches url into destDir, retrying transient failures
+// (truncated bodies / unexpected EOF, connection resets, HTTP 5xx/429) with
+// exponential backoff. Permanent failures — 404s from vendors that removed
+// the file, hash mismatches, budget exhaustion — fail immediately.
+func downloadOne(ctx context.Context, client *http.Client, rawURL, wantSha, destDir string, b *budget, retries int) (string, int64, error) {
+	for attempt := 0; ; attempt++ {
+		fn, size, err := downloadAttempt(ctx, client, rawURL, wantSha, destDir, b)
+		if err == nil || attempt >= retries || !retryable(err) {
+			return fn, size, err
+		}
+		log.Printf("transient download error (%v), retry %d/%d: %s", err, attempt+1, retries, rawURL)
+		if werr := backoff(ctx, attempt); werr != nil {
+			return "", 0, werr
+		}
+	}
+}
+
+// downloadAttempt performs a single fetch of url into destDir, verifying its
+// SHA256 matches wantSha, and returns the stored filename and size. Bytes are
+// reserved against the budget as they stream; if the file is discarded for
+// any reason its reservation is released, so the budget always reflects bytes
+// actually kept on disk.
+func downloadAttempt(ctx context.Context, client *http.Client, rawURL, wantSha, destDir string, b *budget) (string, int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", 0, err
@@ -428,7 +453,7 @@ func downloadOne(ctx context.Context, client *http.Client, rawURL, wantSha, dest
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("HTTP %s", resp.Status)
+		return "", 0, &httpStatusError{Code: resp.StatusCode, Status: resp.Status}
 	}
 	// Known size that cannot fit: defer before reading the body.
 	if resp.ContentLength > 0 && !b.fits(resp.ContentLength) {
@@ -464,7 +489,7 @@ func downloadOne(ctx context.Context, client *http.Client, rawURL, wantSha, dest
 	}
 	got := hex.EncodeToString(h.Sum(nil))
 	if got != wantSha {
-		return "", 0, fmt.Errorf("sha256 mismatch: manifest %s, downloaded %s", wantSha, got)
+		return "", 0, &permanentError{fmt.Errorf("sha256 mismatch: manifest %s, downloaded %s", wantSha, got)}
 	}
 
 	fn := payloadFilename(resp, wantSha)

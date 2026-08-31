@@ -2,11 +2,13 @@ package scraper
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path"
@@ -70,16 +72,18 @@ func (g *GitHubSource) ref() string {
 
 func (g *GitHubSource) listDir(relPath string) ([]ghEntry, error) {
 	u := "https://api.github.com/repos/microsoft/winget-pkgs/contents/" + relPath + "?ref=" + g.ref()
-	req, err := http.NewRequest(http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "WingetMirror-scraper")
-	if g.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+g.Token)
-	}
-	resp, err := g.Client.Do(req)
+	resp, err := getWithRetry(context.Background(), g.Client, func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "WingetMirror-scraper")
+		if g.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+g.Token)
+		}
+		return req, nil
+	}, 3)
 	if err != nil {
 		return nil, err
 	}
@@ -135,20 +139,28 @@ func (g *GitHubSource) Files(pkgID, version string) (map[string][]byte, error) {
 }
 
 func (g *GitHubSource) fetchRaw(u string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "WingetMirror-scraper")
-	resp, err := g.Client.Do(req)
+	// No Authorization header here: download_url points at a raw-content
+	// host, not the API.
+	resp, err := getWithRetry(context.Background(), g.Client, func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "WingetMirror-scraper")
+		return req, nil
+	}, 3)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New(resp.Status)
+		return nil, &httpStatusError{Code: resp.StatusCode, Status: resp.Status}
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func (g *GitHubSource) AllPackageIDs() ([]string, error) {
@@ -282,10 +294,23 @@ func (s *FSSource) AllPackageIDs() ([]string, error) {
 }
 
 // FetchRepoZip downloads the winget-pkgs zipball to destPath unless it
-// already exists. This is several hundred megabytes. Returns the number of
-// bytes newly downloaded (0 when the zip was already present) so callers can
-// charge it against a run's download budget.
+// already exists, retrying once on a transient failure. This is several
+// hundred megabytes. Returns the number of bytes newly downloaded (0 when the
+// zip was already present) so callers can charge it against a run's download
+// budget.
 func FetchRepoZip(client *http.Client, destPath string) (int64, error) {
+	n, err := fetchRepoZipAttempt(client, destPath)
+	if err != nil && retryable(err) {
+		log.Printf("retrying winget-pkgs zipball download after transient error: %v", err)
+		if berr := backoff(context.Background(), 0); berr != nil {
+			return 0, berr
+		}
+		return fetchRepoZipAttempt(client, destPath)
+	}
+	return n, err
+}
+
+func fetchRepoZipAttempt(client *http.Client, destPath string) (int64, error) {
 	if st, err := os.Stat(destPath); err == nil && st.Size() > 0 {
 		return 0, nil
 	}
@@ -303,7 +328,7 @@ func FetchRepoZip(client *http.Client, destPath string) (int64, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("download %s: %s", DefaultRepoZipURL, resp.Status)
+		return 0, &httpStatusError{Code: resp.StatusCode, Status: resp.Status}
 	}
 	tmp := destPath + ".tmp"
 	f, err := os.Create(tmp)
