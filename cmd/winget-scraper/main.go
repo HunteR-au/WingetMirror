@@ -149,8 +149,9 @@ func main() {
 	concurrency := flag.Int("concurrency", 4, "packages processed in parallel")
 	skipInstallers := flag.Bool("skip-installers", false, "mirror manifests only, do not download installer payloads")
 	repoPath := flag.String("repo", "", "local winget-pkgs copy: git clone dir, extracted zip dir, or .zip file (instead of the GitHub API)")
-	fetchRepo := flag.Bool("fetch-repo", false, "download the winget-pkgs zipball (several hundred MB) into <data>/cache and use it as the source; cached zip is reused until -refresh-repo")
+	fetchRepo := flag.Bool("fetch-repo", false, "download the winget-pkgs zipball (several hundred MB) into <data>/cache and use it as the source; cached zip is reused until -refresh-repo or -refresh-repo-days expires it")
 	refreshRepo := flag.Bool("refresh-repo", false, "with -fetch-repo: delete the cached zipball and download a fresh snapshot of winget-pkgs (picks up packages/versions published since the last fetch)")
+	refreshRepoDays := flag.Int("refresh-repo-days", 0, "with -fetch-repo: re-download the zipball when the cached copy is older than this many days (0 = never expires; -refresh-repo overrides)")
 	githubToken := flag.String("github-token", os.Getenv("GITHUB_TOKEN"), "GitHub token for API mode (raises the 60/hour unauthenticated rate limit)")
 	timeout := flag.Duration("timeout", 30*time.Minute, "per-request timeout for downloads")
 	refresh := flag.Bool("refresh", false, "re-fetch manifests from the source even for versions already mirrored (picks up in-place manifest fixes)")
@@ -203,7 +204,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	source, closer, zipBytes, err := buildSource(ctx, client, *repoPath, *fetchRepo, *refreshRepo, *githubToken, *dataDir)
+	source, closer, zipBytes, err := buildSource(ctx, client, *repoPath, *fetchRepo, *refreshRepo, *refreshRepoDays, *githubToken, *dataDir)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -293,7 +294,7 @@ func collectPackages(commaList, file string) ([]string, error) {
 	return pkgs, nil
 }
 
-func buildSource(ctx context.Context, client *http.Client, repoPath string, fetchRepo, refreshRepo bool, token, dataDir string) (scraper.Source, interface{ Close() error }, int64, error) {
+func buildSource(ctx context.Context, client *http.Client, repoPath string, fetchRepo, refreshRepo bool, refreshRepoDays int, token, dataDir string) (scraper.Source, interface{ Close() error }, int64, error) {
 	var zipBytes int64
 	if fetchRepo && repoPath == "" {
 		repoPath = filepath.Join(dataDir, "cache", "winget-pkgs-master.zip")
@@ -303,6 +304,10 @@ func buildSource(ctx context.Context, client *http.Client, repoPath string, fetc
 			} else if !os.IsNotExist(err) {
 				return nil, nil, 0, fmt.Errorf("refresh repo cache: %w", err)
 			}
+		} else if refreshRepoDays > 0 {
+			if err := removeZipOlderThan(repoPath, refreshRepoDays); err != nil {
+				return nil, nil, 0, fmt.Errorf("refresh repo cache: %w", err)
+			}
 		}
 		log.Printf("downloading winget-pkgs zipball to %s (several hundred MB, skipped if present) ...", repoPath)
 		n, err := scraper.FetchRepoZip(client, repoPath)
@@ -310,12 +315,36 @@ func buildSource(ctx context.Context, client *http.Client, repoPath string, fetc
 			return nil, nil, 0, fmt.Errorf("fetch winget-pkgs zipball: %w", err)
 		}
 		zipBytes = n
-	} else if refreshRepo {
-		log.Printf("NOTE: -refresh-repo only affects the zipball cached by -fetch-repo; it has no effect here")
+	} else if refreshRepo || refreshRepoDays > 0 {
+		log.Printf("NOTE: -refresh-repo/-refresh-repo-days only affect the zipball cached by -fetch-repo; they have no effect here")
 	}
 	if repoPath != "" {
 		src, closer, err := scraper.NewLocalSource(repoPath)
 		return src, closer, zipBytes, err
 	}
 	return &scraper.GitHubSource{Client: client, Token: token}, nil, 0, nil
+}
+
+// removeZipOlderThan deletes the cached zipball when its modification time
+// (i.e. when it finished downloading) is more than maxDays ago, so the next
+// FetchRepoZip call downloads a fresh snapshot. A missing file is fine.
+func removeZipOlderThan(repoPath string, maxDays int) error {
+	st, err := os.Stat(repoPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	age := time.Since(st.ModTime())
+	ageDays := age.Hours() / 24
+	if age <= time.Duration(maxDays)*24*time.Hour {
+		log.Printf("cached zipball is %.1f day(s) old (within -refresh-repo-days %d); reusing it", ageDays, maxDays)
+		return nil
+	}
+	if err := os.Remove(repoPath); err != nil {
+		return err
+	}
+	log.Printf("cached zipball is %.1f day(s) old (older than -refresh-repo-days %d); downloading a fresh snapshot", ageDays, maxDays)
+	return nil
 }

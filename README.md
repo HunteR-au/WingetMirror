@@ -67,10 +67,17 @@ Useful flags: `-versions N` (latest N versions per package, default 1, `0` = all
 
 The `-fetch-repo` zipball is downloaded once and then reused — it is a frozen
 snapshot, so packages and versions published after the fetch are invisible to
-`-repo`/`-fetch-repo` runs until you refresh it. Pass `-refresh-repo` to
-delete the cached zip and pull a current snapshot (the re-download is charged
-against that run's `-max-download` budget); a sensible cadence is adding
-`-refresh-repo` to e.g. the first scheduled run of each week.
+`-repo`/`-fetch-repo` runs until you refresh it. Two ways to refresh:
+
+- `-refresh-repo` — delete the cached zip and pull a current snapshot now.
+- `-refresh-repo-days N` — re-download automatically whenever the cached zip
+  is more than N days old (its file modification time, i.e. when it finished
+  downloading). Ideal for scheduled runs: `-fetch-repo -refresh-repo-days 7`
+  keeps the snapshot at most a week stale with no manual step; within the
+  window the cached zip is reused.
+
+Either way the re-download is charged against that run's `-max-download`
+budget.
 
 ### Continual scraping / download tracking
 
